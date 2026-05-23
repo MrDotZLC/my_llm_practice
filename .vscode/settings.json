@@ -1,0 +1,9 @@
+{
+    "editor.defaultFormatter": "ms-vscode.cpptools",
+    "C_Cpp.clang_format_style": "file",
+    "C_Cpp.clang_format_fallbackStyle": "Google",
+    "C_Cpp.formatting": "clangFormat",
+    "cmake.configureOnEdit": true,
+    "cmake.deleteBuildDirOnConfigure": true,
+    "commentTranslate.hover.enabled": true,
+}
