@@ -1,0 +1,8 @@
+seq_len,head_dim,batch_size,num_heads,causal,kernel,latency_ms,tflops,bandwidth_gb_s
+16,64,1,1,true,flash_attn_v4_full,0.0055,0.0120,0.0000
+256,64,1,1,false,flash_attn_v4_full,0.0504,0.3331,0.0000
+256,64,1,1,true,flash_attn_v4_full,0.0438,0.3833,0.0000
+256,32,1,1,true,flash_attn_v4_full,0.0271,0.3096,0.0000
+256,128,1,1,true,flash_attn_v4_full,0.0796,0.4216,0.0000
+512,64,2,8,true,flash_attn_v4_full,0.7609,1.4112,0.0000
+1024,64,1,12,true,flash_attn_v4_full,2.1508,1.4977,0.0000
