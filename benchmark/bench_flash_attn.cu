@@ -81,7 +81,7 @@ static bool verify(
     return pass;
 }
 
-// 工具：device __half buffer → host float buffer
+// device __half buffer → host float buffer
 static void copy_output(
     const __half* d_src, float* h_dst, int n)
 {
@@ -128,7 +128,7 @@ static void bench_one_size(int seq_len, int head_dim) {
     // ---- CPU 参考 ----
     const bool do_verify = (seq_len <= 256);
     std::vector<float> hO_cpu(n, 0.f);
-    // std::vector<float> hO_gpu(n, 0.f);  // 当前版本输出（临时）
+    // std::vector<float> hO_gpu(n, 0.f);  // 当前版本输出
 
     if (do_verify) {
         printf("  [verify] running CPU reference...\n");
@@ -228,7 +228,7 @@ static void bench_v4(int seq_len, int head_dim,
     CUDA_CHECK(cudaMemcpy(dK, hK.data(), total*sizeof(__half), cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(dV, hV.data(), total*sizeof(__half), cudaMemcpyHostToDevice));
 
-    // ---- 修正 1：全量开辟 CPU 验证空间，覆盖所有 Batch 和 Head ----
+    // ---- 全量开辟 CPU 验证空间，覆盖所有 Batch 和 Head ----
     const bool do_verify = (seq_len <= 256);
     std::vector<float> hO_cpu(total, 0.f); 
 
@@ -238,7 +238,6 @@ static void bench_v4(int seq_len, int head_dim,
         for (int b = 0; b < batch_size; b++) {
             for (int h = 0; h < num_heads; h++) {
                 int offset = (b * num_heads + h) * n;
-                // 注意：请根据你实际的 CPU 函数名调整（例如 cpu_attention_ref_causal）
                 cpu_attention_ref(hQ.data() + offset, 
                                   hK.data() + offset, 
                                   hV.data() + offset,
@@ -256,7 +255,7 @@ static void bench_v4(int seq_len, int head_dim,
     cfg.bench_iters  = 100;
     cfg.flops        = flops;
 
-    // ---- 修正 2：在正式性能测试前再次清零，确保排除干扰 ----
+    // ---- 在正式性能测试前再次清零，确保排除干扰 ----
     CUDA_CHECK(cudaMemset(dO, 0, total * sizeof(__half)));
     
     auto result = run_bench("flash_attn_v4_full",
@@ -279,7 +278,7 @@ static void bench_v4(int seq_len, int head_dim,
         fclose(fp);
     }
 
-    // ---- 修正 3：拉回完整大小的 GPU 数据进行全局对齐比对 ----
+    // ---- 拉回完整大小的 GPU 数据进行全局对齐比对 ----
     if (do_verify) {
         std::vector<__half> hO_half(total);
         std::vector<float> hO_gpu(total);

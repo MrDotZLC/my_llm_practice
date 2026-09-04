@@ -10,7 +10,7 @@ static_assert(BK % 4 == 0);
 static_assert(BN % 4 == 0);
 
 // ---------------------------------------------------------------
-// 改动 1：用 PTX ld.global.ca 显式加载，无分支，编译器可乱序调度
+// 用 PTX ld.global.ca 显式加载，无分支，编译器可乱序调度
 // __ldg 走 texture cache 路径（只读），SM75 上等价于
 // ld.global.nc.v4.f32，warp scheduler 可在数据未就绪时切换
 // ---------------------------------------------------------------
@@ -31,7 +31,7 @@ __device__ __forceinline__ float4 ldg128_safe(
 }
 
 // ---------------------------------------------------------------
-// 改动 2：__launch_bounds__ 限制每线程寄存器数
+// __launch_bounds__ 限制每线程寄存器数
 // 256 线程/block，目标 occupancy = 2 blocks/SM（SM75 共 64KB smem）
 // double buf 占 32KB，2 blocks × 32KB = 64KB，恰好满
 // 限制寄存器 ≤ 64，保证 2 blocks 并发
@@ -193,7 +193,7 @@ void cuda_core_sgemm_v5_double_buf(
     int M, int N, int K,
     float alpha, float beta)
 {
-    // 改动 5：显式配置 smem 上限，保证 32KB 分配成功
+    // 显式配置 smem 上限，保证 32KB 分配成功
     cudaFuncSetAttribute(
         cuda_core_sgemm_v5_double_buf_kernel,
         cudaFuncAttributePreferredSharedMemoryCarveout,

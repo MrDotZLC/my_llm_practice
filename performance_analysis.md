@@ -2,7 +2,7 @@
 
 **Project:** llm-kernel-bench  
 **Hardware:** NVIDIA GTX 1660 Ti, SM75 (Turing), FP32 peak 5.44 TFLOPS, 288 GB/s HBM bandwidth  
-**Environment:** WSL2 + WDDM, clock locked at 300 MHz (peak 1770 MHz); all absolute TFLOPS ≈ 17% of native. Relative speedups are environment-independent.
+**Environment:** WSL2, clock locked at 300 MHz (peak 1770 MHz); all absolute TFLOPS ≈ 17% of native. Relative speedups are environment-independent.
 
 ---
 
