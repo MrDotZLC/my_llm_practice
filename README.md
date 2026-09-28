@@ -30,28 +30,35 @@ A hands-on CUDA kernel optimization project covering SGEMM, HGEMM (WMMA / MMA PT
 ```text
 llm-kernel-bench/
 ├── include/            # Kernel 与工具类头文件 / Kernel & utility headers
-│   ├── gemm.h
+│   ├── gemm.h          # 全部 GEMM kernel 的对外声明
 │   ├── attention.h
-│   ├── benchmark.h
-│   ├── utils.h
+│   ├── benchmark.h     # run_bench / BenchResult 计时工具
 │   ├── tensor.h
-│   └── dtype.h
+│   ├── kv_cache.h
+│   ├── my_epilogue.h
+│   ├── utils.h
+│   ├── dtype.h
+│   └── hello.h
 ├── src/                # 工具类源文件 / Utility source files
-│   ├── tensor.cpp
+│   ├── utils.cu
 │   ├── kv_cache.cu
-│   └── utils.cu
+│   └── hello.cpp
 ├── kernels/
-│   ├── gemm/           # SGEMM v1–v6, WMMA v1–v4, MMA v1–v3, CUTLASS v1–v2
-│   └── attention/      # FlashAttention v1–v4
+│   ├── cuda_core_sgemm/   # FP32 CUDA Core SGEMM v1–v7（含学习路径文档）
+│   ├── cublas_gemm/       # cuBLAS 基线
+│   ├── wmma/              # FP16 WMMA hgemm v1–v4
+│   ├── mma/               # FP16 MMA PTX hgemm v1–v4
+│   ├── cutlass/           # CUTLASS hgemm v1–v2
+│   └── flash_attention/   # FlashAttention v1–v4（含文档）
 ├── benchmark/          # Harness: memory alloc, kernel dispatch, stats
-│   ├── bench_gemm_cudacore.cu
+│   ├── bench_sgemm_cuda_core.cu
 │   ├── bench_hgemm_wmma.cu
 │   ├── bench_hgemm_mma.cu
 │   ├── bench_hgemm_cutlass.cu
-│   └── bench_flash_attn.cu
+│   ├── bench_flash_attn.cu
+│   └── test_cublas.cpp / test_hello.cpp
 ├── results/            # 测试结果表格 / CSV benchmark outputs
-├── docs/
-│   └── PERFORMANCE_ANALYSIS.md   # 性能分析报告 / Detailed analysis report
+├── 性能分析.md          # 性能分析报告 / Detailed analysis report
 └── CMakeLists.txt
 
 ```
@@ -72,12 +79,12 @@ llm-kernel-bench/
 
 **WSL2 环境限制 (WSL2 Constraints):**
 
-* **WDDM clock lock @ 300 MHz (peak 1770 MHz):** All absolute TFLOPS ≈ 17% of native values.
-* **Tensor Core not activated under WSL2:** FP16 paths perform on par with FP32.
-* **nsys / ncu hardware counters unavailable:** Roofline verification via relative speedup only.
+* **绝对 TFLOPS 随温度/时钟漂移：** 历史上出现过 WDDM 锁频，把性能压到原生峰值的约 17%。2026-09-28 用 Driver 560.94 复测，锁频已解除——cuBLAS FP32 可达 3.5~4.7 TFLOPS（5.44 TFLOPS 峰值的 65%~86%）——但同一台机器上仍会随温度漂移：本文旧表（1024³）的绝对值就比本次重跑高 30%~60%（v4 1.89 vs 1.34、cuBLAS ~2.5 vs 1.53），这是测量时机器更冷，不是算法差异。**跨版本比较只用同一进程内测得的比值。**
+* **WSL2 下 Tensor Core 未激活：** FP16 路径的实测性能与 FP32 相当。
+* **nsys / ncu 硬件计数器不可用：** 本机的 `ncu` 报 `Unknown Error on device 0`，因此瓶颈定位改用静态 SASS 分析（`cuobjdump -sass`）+ 消融实验（例如把 kernel 的全局访存整体删掉再测）。
 
-所有版本间加速比在原生 Linux 环境下仍然有效，绝对 TFLOPS 数据需在原生环境重新测量。
-*All relative speedups (inter-version ratios) remain valid. Absolute TFLOPS should be re-measured in a native Linux environment.*
+旧表里 v1–v6 与 cuBLAS 的绝对 TFLOPS 是在更早、机器更冷的状态下测得的，数值偏高；跨版本加速比仍然有效。
+*The older absolute TFLOPS values were measured in an earlier, cooler machine state and read high; relative speedups remain valid.*
 
 ---
 
@@ -85,15 +92,27 @@ llm-kernel-bench/
 
 ### SGEMM — FP32 CUDA Core
 
-| Version | Key Optimization | BM×BN×BK | TFLOPS | Peak% |
-| --- | --- | --- | --- | --- |
-| v1 naive | Baseline, global memory | — | 0.32 | 5.9% |
-| v2 smem | Shared memory tiling | 32×32×32 | 0.57 | 10.5% |
-| v3 coarsen | Thread coarsening (TM=TN=4) | 64×64×32 | 1.13 | 20.8% |
-| v4 vec | float4 vectorized load + smem_A transpose | 64×64×32 | 1.89 | 34.7% |
-| v5 double_buf | Double buffering | 64×64×32 | 1.91 | 35.1% |
-| v6 large_tile | Tile 128×128, cross ridge point | 128×128×16 | 2.53 | 46.5% |
-| cuBLAS FP32 | Reference | — | ~2.5 | ~46% |
+全部版本在一次完整运行中重新测量（2026-09-28），按学习路径 2.1 → 2.10 的推进顺序排列：
+
+| 版本 / Version | 核心优化 / Key Optimization | 分块 BM×BN×BK | 1024³ TFLOPS | 4096³ TFLOPS | 4096³ vs cuBLAS |
+| --- | --- | --- | --- | --- | --- |
+| v1 naive | 朴素实现，逐元素直读全局内存 | — | 0.23 | 0.25 | 0.09× |
+| v2 smem | 共享内存分块（32×32，1 元素/线程） | 32×32×32 | 0.49 | 0.52 | 0.18× |
+| v3 coarsen | 线程粗粒化 TM=TN=4 + smem_A 转置 | 64×64×32 | 0.90 | 0.94 | 0.36× |
+| v4 vec | float4 向量化搬运 | 64×64×32 | 1.34 | 1.39 | 0.56× |
+| v5 swizzle | 标量粒度 swizzle（**无效**，见 2.9） | 64×64×32 | 1.30 | 1.34 | 0.53× |
+| v5 padding | smem_A padding，消 8 路写冲突 | 64×64×32 | 1.44 | 1.52 | 0.57× |
+| v5 double_buf | 双缓冲 + 寄存器预取 | 64×64×32 | 1.35 | 1.47 | 0.56× |
+| v6 large_tile | 128×128 大分块，跨 Roofline 拐点 | 128×128×16 | 1.85 | 2.04 | 0.76× |
+| v5 swizzle4 | **float4 粒度 swizzle**（修正 v5 swizzle） | 64×64×32 | 1.41 | 1.64 | 0.61× |
+| v7 swizzle8 | **8×8 寄存器分块 + float4 swizzle** | 128×128×32 | **2.13** | **2.33** | **0.87×** |
+| cuBLAS FP32 | 官方参考基线 | — | 1.53 | 2.68 | 1.00× |
+
+逐版本的推导见 [GEMM 优化学习路径](kernels/cuda_core_sgemm/GEMM优化学习路径（CUDA Core、WMMA、MMA、CUTLASS）.md) 第 2.9、2.10 节与 [性能分析报告](性能分析.md) 第 2.6、2.7 节。
+
+> **关于 `results/bench_sgemm_cuda_core.csv` 的读法：** harness 做了三件事来保证比值可信——① 每个被测 kernel 前后各测一次 cuBLAS 基线，取两侧平均作为该 kernel 的比值基准；② 每个计时窗口用 `pick_iters()` 拉到 ~1 秒（太短会被 DVFS 瞬态放大，太长机器会进入热平衡）；③ 每个 kernel 正式计时两遍取较小值。表格里的 cuBLAS 行是本尺寸全部基线采样的中位数。
+>
+> 此前"分块开头测一次基线、再比后面几十秒到几分钟后才跑完的 kernel"的写法会让 `vs_cublas` 失真到 1.5 倍以上、甚至方向反掉（实测 cuBLAS@2048：冷态 4.50 ms → 连续压 40 s 后 7.18 ms）。改完后本次 4096³ 各行的隐含基准落在 48.8~55.5 ms（显示值 51.4 ms）。注意绝对 TFLOPS 仍取决于整机热状态，散热饱和时全表会整体偏低，**跨版本比较请只使用 `vs_cublas` 列**。
 
 ### HGEMM — FP16 Tensor Core (WMMA API)
 
@@ -145,7 +164,7 @@ cmake .. -DCMAKE_BUILD_TYPE=Release
 make -j$(nproc)
 
 # 运行 benchmark / Run a benchmark
-./bench_gemm_cudacore      # SGEMM v1–v6
+./bench_sgemm_cuda_core    # SGEMM v1–v7
 ./bench_hgemm_wmma         # WMMA v1–v4
 ./bench_hgemm_mma          # MMA PTX v1–v3
 ./bench_hgemm_cutlass      # CUTLASS v1–v2
@@ -165,10 +184,12 @@ make -j$(nproc)
 * **CUTLASS WarpShape:** GemmShape<32,32,32> triggers a crosswise ≤ cache line assertion. Use GemmShape<64,64,32>.
 * **Causal mask must be register-level:** A smem-level mask in FlashAttention v4 causes incomplete coverage due to thread assignment asymmetry. Apply mask to accumulator registers after MMA, before writing back to smem.
 * **warp_reduce broadcast:** `__shfl_down_sync` leaves the result only in lane 0; an additional `__shfl_sync(..., 0)` is required to broadcast to all lanes.
+* **Shared memory swizzle must be 128-bit granular:** XOR-ing the *column index* (e.g. `m ^ (k_ & 0x1C)`) does remove the bank conflict, but it also hides address contiguity from the compiler, so `LDS.128` degenerates into scalar loads (+13% instructions) and the kernel ends up *slower* than no swizzle at all. XOR the *float4 group index* instead: `col = (((m>>2) ^ (k_>>2)) << 2) | (m & 3)`. See `sgemm_v5_swizzle4.cu` / `sgemm_v7_swizzle8.cu`.
+* **Check smem bytes-per-FLOP before choosing a register tile:** a 4×4 tile needs 1.0 byte/FLOP from smem, which exactly equals this GPU's LDS (128 B/cycle) : FMA (128 FLOP/cycle) ratio — so FMA can never exceed ~50% of peak, no matter how well it is scheduled. Going to 8×8 halves it to 0.5 byte/FLOP and gives a 1.5× speedup.
 
 ---
 
 ## 性能分析报告 / Performance Analysis Report
 
-**ZH:** 详细的优化决策分析、Roofline 模型推导与经验总结见 docs/PERFORMANCE_ANALYSIS.md。
-**EN:** See docs/PERFORMANCE_ANALYSIS.md for a full technical breakdown of optimization decisions, roofline analysis, and lessons learned.
+**ZH:** 详细的优化决策分析、Roofline 模型推导与经验总结见仓库根目录的 [性能分析.md](性能分析.md)；各 kernel 的逐版本推导见 [kernels/cuda_core_sgemm/GEMM优化学习路径（CUDA Core、WMMA、MMA、CUTLASS）.md](kernels/cuda_core_sgemm/GEMM优化学习路径（CUDA Core、WMMA、MMA、CUTLASS）.md)。  
+**EN:** See [性能分析.md](性能分析.md) for the technical breakdown of optimization decisions and roofline analysis, and the per-version walkthrough under `kernels/cuda_core_sgemm/`.

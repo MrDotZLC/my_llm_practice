@@ -76,6 +76,18 @@ void cuda_core_sgemm_v6_large_tile(
     int M, int N, int K,
     float alpha = 1.f, float beta = 0.f);
 
+// FP32 float4 粒度 swizzle（修正 v5_swizzle 用标量 swizzle 破坏向量化加载的问题）
+void cuda_core_sgemm_v5_swizzle4(
+    const float*  A, const float*  B, float*  C,
+    int M, int N, int K,
+    float alpha = 1.f, float beta = 0.f);
+
+// FP32 8x8 寄存器分块 + float4 粒度 swizzle（大 tile + 更高算术强度）
+void cuda_core_sgemm_v7_swizzle8(
+    const float*  A, const float*  B, float*  C,
+    int M, int N, int K,
+    float alpha = 1.f, float beta = 0.f);
+
 
 // FP16 WMMA Naive（Tensor Core，mma fragment API）
 void wmma_hgemm_v1_naive(

@@ -4,6 +4,14 @@
 // 覆盖：sGEMM v1-v7 / WMMA v1-v3 / MMA v1-v3 / CUTLASS v1-v2 / cuBLAS
 // 每个规模输出：latency(ms) / TFLOPS / vs_cublas 比值
 // 同时执行正确性验证：GPU结果 vs CPU参考，误差 < K * 1e-6
+//
+// 计时方法（避免热漂移污染比值）：
+//   1) 每个被测 kernel 的前后各测一次 cuBLAS 基线，用两侧平均作为该 kernel 的比值基准；
+//   2) 表格顶部的 cuBLAS 行取本尺寸全部基线采样的中位数；
+//   3) 每个 kernel / 基线都用 pick_iters() 把计时窗口拉到 ~1 秒：
+//      窗口太短会被 DVFS 瞬态放大，窗口太长机器会进入热平衡，
+//      两者都会让同一个 kernel 的相邻两次测量差出 1.5 倍以上。
+//   4) 每个 kernel 正式计时两遍取较小值（min），单次偶发的时钟/DVFS 抖动不会污染结果。
 // ----------------------------------------------------------------
 #include "gemm.h"
 #include "benchmark.h"
@@ -46,6 +54,33 @@ static void cpu_sgemm_ref(
 static void half2float_buf(const __half* src, float* dst, int n) {
     for (int i = 0; i < n; i++)
         dst[i] = __half2float(src[i]);
+}
+
+// 把计时窗口的长度拉到 ~1 秒，返回建议的迭代次数。
+//   窗口太短（几十 ms）：DVFS / 功耗瞬态会被放大成 1.5~3 倍的误差
+//                        （实测同一进程内 cuBLAS@2048 相邻两次可差 2 倍以上）；
+//   窗口太长（几十秒）：机器进入热平衡，同一个 kernel 前后漂移 1.6 倍以上。
+template <typename Fn>
+static int pick_iters(Fn&& fn, float target_ms = 1000.f)
+{
+    cudaEvent_t a, b;
+    CUDA_CHECK(cudaEventCreate(&a));
+    CUDA_CHECK(cudaEventCreate(&b));
+    fn();                                   // 预热，排除首次 launch 开销
+    CUDA_CHECK(cudaEventRecord(a));
+    for (int i = 0; i < 3; ++i) fn();
+    CUDA_CHECK(cudaEventRecord(b));
+    CUDA_CHECK(cudaEventSynchronize(b));
+    float ms = 0.f;
+    CUDA_CHECK(cudaEventElapsedTime(&ms, a, b));
+    CUDA_CHECK(cudaEventDestroy(a));
+    CUDA_CHECK(cudaEventDestroy(b));
+
+    const float per_call = ms / 3.f;
+    int it = (per_call > 0.f) ? (int)(target_ms / per_call) : 1000;
+    if (it < 10)   it = 10;
+    if (it > 20000) it = 20000;   // 小尺寸上限放宽，保证窗口也有几百 ms
+    return it;
 }
 
 // 正确性检查：GPU结果(host侧float*) vs CPU参考
@@ -148,13 +183,21 @@ static void bench_one_size(cublasHandle_t handle, int M, int N, int K) {
     // ================================================================
 #define RUN_BENCH_FP32(label, kernel_fn, reset_fn, copy_back_fn)          \
     do {                                                                    \
+        /* 基线前采样：与后面的后采样一起夹住被测 kernel */                    \
+        const float baseline_before = measure_cublas_fp32();                \
         reset_fn;                                                           \
         BenchConfig cfg;                                                    \
         cfg.warmup_iters = 10;                                              \
-        cfg.bench_iters  = 100;                                             \
+        cfg.bench_iters  = pick_iters([&]() { kernel_fn; });                \
         cfg.flops        = flops;                                           \
-        auto result = run_bench(label, [&]() { kernel_fn; }, cfg,          \
-                                cublas_fp32_ms);                                 \
+        /* 测两遍取较小值：时钟/DVFS 的瞬态只会让结果变慢，取 min 是更稳的估计 */  \
+        auto r1 = run_bench(label, [&]() { kernel_fn; }, cfg, 0.f);         \
+        auto r2 = run_bench(label, [&]() { kernel_fn; }, cfg, 0.f);         \
+        auto result = (r1.latency_ms < r2.latency_ms) ? r1 : r2;            \
+        /* 基线后采样：取两侧平均，消除长时间满载带来的热漂移 */                 \
+        const float baseline_after = measure_cublas_fp32();                 \
+        result.vs_baseline = 0.5f * (baseline_before + baseline_after)      \
+                             / result.latency_ms;                           \
         results.push_back(result);                                          \
         if (do_verify) {                                                    \
             copy_back_fn;                                                   \
@@ -184,27 +227,43 @@ static void bench_one_size(cublasHandle_t handle, int M, int N, int K) {
     } while (0)
 
     std::vector<BenchResult> results;
-    float cublas_fp32_ms = 0.f;
     float cublas_fp16_ms = 0.f;
 
     // ================================================================
-    // 4. cuBLAS 基线（最先跑，获取 cublas_ms）
+    // 4. cuBLAS 基线
+    //
+    // 不能"在分块开头测一次基线，再拿去比后面依次跑完的 kernel"：一次全量运行
+    // 要 8 分钟以上，机器散热饱和后同一个 kernel 的延迟可以漂移 1.6 倍以上
+    // （实测 cuBLAS@2048：冷态 4.50 ms -> 连续压 40 s 后 7.18 ms），
+    // 这样算出来的 vs_cublas 会失真，甚至方向都反了。
+    //
+    // 改为：把基线夹在每个被测 kernel 的两侧，取两侧平均作为该 kernel 的比较基准；
+    // 表格里的 cuBLAS 行则用本尺寸内所有基线采样（每个 kernel 前后各一次）的中位数。
+    //
+    // 配套地，大尺寸下把计时迭代数从 100 降到 20：100 次迭代会让 4096 分块
+    // 单块就压满 5 分钟，机器进入热平衡后连表内各行的绝对值都互相不可比。
     // ================================================================
-    {
+    std::vector<float> cublas_fp32_samples;
+
+    // 基线与每个 kernel 的计时窗口都用 pick_iters 拉到 ~1 秒
+    const int baseline_iters = pick_iters([&]() {
+        cublas_hgemm_fp32(handle, dA_fp32, dB_fp32, dC_fp32, M, N, K, 1.f, 0.f);
+    });
+
+    auto measure_cublas_fp32 = [&]() -> float {
         CUDA_CHECK(cudaMemset(dC_fp32, 0, M * N * sizeof(float)));
         BenchConfig cfg;
         cfg.warmup_iters = 10;
-        cfg.bench_iters  = 100;
+        cfg.bench_iters  = baseline_iters;
         cfg.flops        = flops;
         auto r = run_bench("cuBLAS_fp32",
                         [&]() { cublas_hgemm_fp32(handle,
                                                     dA_fp32, dB_fp32, dC_fp32,
                                                     M, N, K, 1.f, 0.f); },
                         cfg, 0.f);
-        cublas_fp32_ms = r.latency_ms;
-        r.vs_baseline  = 1.0f;
-        results.push_back(r);
-    }
+        cublas_fp32_samples.push_back(r.latency_ms);
+        return r.latency_ms;
+    };
     // {
     //     CUDA_CHECK(cudaMemset(dC_fp16, 0, M * N * sizeof(__half)));
     //     BenchConfig cfg;
@@ -316,6 +375,26 @@ static void bench_one_size(cublasHandle_t handle, int M, int N, int K) {
                               cudaMemcpyDeviceToHost))
     );
 
+    // v5: float4 粒度 swizzle（修正 v5_swizzle 用标量 swizzle 破坏向量化加载的问题）
+    RUN_BENCH_FP32(
+        "cuda_core_sgemm_v5_swizzle4",
+        cuda_core_sgemm_v5_swizzle4(dA_fp32, dB_fp32, dC_fp32, M, N, K, 1.f, 0.f),
+        CUDA_CHECK(cudaMemset(dC_fp32, 0, M * N * sizeof(float))),
+        CUDA_CHECK(cudaMemcpy(hC_gpu.data(), dC_fp32,
+                              M * N * sizeof(float),
+                              cudaMemcpyDeviceToHost))
+    );
+
+    // v7: 8x8 寄存器分块 + float4 粒度 swizzle（提高 smem 算术强度）
+    RUN_BENCH_FP32(
+        "cuda_core_sgemm_v7_swizzle8",
+        cuda_core_sgemm_v7_swizzle8(dA_fp32, dB_fp32, dC_fp32, M, N, K, 1.f, 0.f),
+        CUDA_CHECK(cudaMemset(dC_fp32, 0, M * N * sizeof(float))),
+        CUDA_CHECK(cudaMemcpy(hC_gpu.data(), dC_fp32,
+                              M * N * sizeof(float),
+                              cudaMemcpyDeviceToHost))
+    );
+
 
     // ================================================================
     // 6. WMMA 系列（FP16）
@@ -359,6 +438,23 @@ static void bench_one_size(cublasHandle_t handle, int M, int N, int K) {
     // ================================================================
     // 9. 输出结果表格
     // ================================================================
+    // cuBLAS 基线行：取本尺寸内所有采样（每个 kernel 前后各一次）的中位数，
+    // 这样表格里的基线也是一个"典型"值，而不是某一次冷启动的偶然值。
+    if (!cublas_fp32_samples.empty()) {
+        std::vector<float> s = cublas_fp32_samples;
+        std::sort(s.begin(), s.end());
+        const float baseline_median = s[s.size() / 2];
+        BenchResult cb;
+        cb.name           = "cuBLAS_fp32";
+        cb.latency_ms     = baseline_median;
+        cb.tflops         = (flops > 0)
+                                ? (float)(flops / (baseline_median * 1e-3) / 1e12)
+                                : 0.f;
+        cb.bandwidth_gb_s = 0.f;
+        cb.vs_baseline    = 1.0f;
+        results.insert(results.begin(), cb);
+    }
+
     print_table(results);
 
     // CSV 追加写入
